@@ -32,11 +32,43 @@ two probes below.
 | `POST /api/v1/party/settings` | Host settings: approval, theme, name, visibility |
 | `POST /api/v1/party/leave` | Leave the room |
 | `GET /api/v1/party/public?device_id=` | Public room list (never joins the caller) |
+| `WS /api/v1/party/ws?code=&device_id=` | Room socket: live snapshots (see below); `x-api-key` header required |
 
 Rules that must stay identical to the Vercel version: Google sign-in required for
 create/join/snapshot (`403 {"error":"google_required"}`), ban check on every route,
 6-character codes without O/0/I/1, public/private visibility, the 60-second
 empty-room sweep, the 100-member cap, host-only rules and open-control guests.
+
+## Real-time sync (WebSocket + revision)
+
+Phones that have a socket URL connect **directly to this service** —
+`wss://<service>.onrender.com/api/v1/party/ws?code=<code>&device_id=<device_id>` with
+the same `x-api-key` header — because the Vercel rewrite proxy carries HTTP only.
+The socket applies the same gates as the REST snapshot (API key, device ban, Google
+sign-in) and additionally requires the caller to already be a member of a live room:
+subscribing never joins. A successful connect immediately receives one snapshot.
+
+Every room snapshot (REST and socket alike) carries a `revision` integer that starts
+at 1 and goes up by exactly one on every accepted change: host/guest state push
+(except a host push inside the 10-second guest-control window, which changes
+nothing), queue replace/append, a new chat message (a duplicate `client_id` retry
+does not count), a song/theme request, a host decision, settings, a member leaving,
+and a member joining. Phones drop snapshots whose revision is older than the last one
+they applied; older apps simply ignore the field.
+
+On every change the service broadcasts a fresh snapshot to every socket in the room,
+built per socket because parts of it differ per member (`mine`, `you_are_host`,
+`can_control`). The party logic reports changes through `onPartyChange` in
+`src/party.ts`; the broadcaster in `src/server.ts` closes a socket whose snapshot can
+no longer be built (room ended or swept, member left). The service pings every 25 s
+and drops sockets that do not pong; a pong also refreshes the member's presence, so
+connected phones stay in the member list and their room is never swept while they
+listen. Receiving socket traffic also keeps the free service awake.
+
+Deploy order matters: the `revision` column is owned by `spotineil-web`
+(`migrate()`), so deploy the web schema **before** a service build that reads it
+(loading any signed-in admin page runs the migration). All REST routes are unchanged;
+host state pushes still use REST.
 
 ## Run locally
 

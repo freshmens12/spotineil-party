@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { WebSocket, WebSocketServer } from "ws";
 import { bannedFields, callerOf, getBan, hasApiKey, rateLimited, type Caller } from "./auth";
 import { closePool, findPartyTables, REQUIRED_PARTY_TABLES } from "./db";
 import {
@@ -9,11 +10,14 @@ import {
   joinPartyRoom,
   leavePartyRoom,
   listPublicParties,
+  onPartyChange,
   partySnapshot,
+  partySocketSnapshot,
   pushPartyState,
   replacePartyQueue,
   requestPartyTrack,
   sendPartyMessage,
+  touchPartyMember,
   updatePartySettings,
   type PartyFail,
 } from "./party";
@@ -427,6 +431,126 @@ const server = createServer((req, res) => {
   });
 });
 
+// ---- Listen Party real-time sync (WebSocket) ----
+//
+// Phones connect directly to this service (wss://…/api/v1/party/ws), not through Vercel:
+// the rewrite proxy is HTTP-only. Every accepted room change broadcasts a fresh snapshot
+// built per socket, because parts of it differ per member (`mine`, `you_are_host`,
+// `can_control`). REST stays exactly as before; a phone with no socket just polls.
+
+type SocketEntry = { ws: WebSocket; code: string; caller: Caller; alive: boolean };
+
+const roomSockets = new Map<string, Set<SocketEntry>>();
+const allSockets = new Set<SocketEntry>();
+
+async function broadcastRoom(code: string): Promise<void> {
+  const set = roomSockets.get(code);
+  if (!set || set.size === 0) return;
+  for (const entry of [...set]) {
+    if (entry.ws.readyState !== WebSocket.OPEN) continue;
+    try {
+      const snapshot = await partySocketSnapshot(code, entry.caller);
+      // Room ended/swept, or this member left: close just that socket.
+      if (!snapshot) {
+        entry.ws.close(1000, "room gone");
+        continue;
+      }
+      entry.ws.send(JSON.stringify(snapshot));
+    } catch (err) {
+      console.error("party broadcast failed:", err);
+      entry.ws.terminate();
+    }
+  }
+}
+
+onPartyChange((code) => {
+  void broadcastRoom(code);
+});
+
+const wss = new WebSocketServer({ noServer: true });
+
+// Ping every 25 s; a socket that does not pong by the next round is dropped. A pong also
+// refreshes the member's presence, so a connected phone stays in the member list and its
+// room is never swept while it is listening.
+const PING_MS = 25_000;
+const pingTimer = setInterval(() => {
+  for (const entry of [...allSockets]) {
+    if (entry.ws.readyState !== WebSocket.OPEN) continue;
+    if (!entry.alive) {
+      entry.ws.terminate();
+      continue;
+    }
+    entry.alive = false;
+    try {
+      entry.ws.ping();
+    } catch {
+      entry.ws.terminate();
+    }
+  }
+}, PING_MS);
+pingTimer.unref();
+
+function rejectUpgrade(socket: { write: (data: string) => unknown; destroy: () => void }, status: number, text: string): void {
+  socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
+}
+
+server.on("upgrade", async (req, socket, head) => {
+  try {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname !== "/api/v1/party/ws") {
+      socket.destroy();
+      return;
+    }
+    if (!hasApiKey(req.headers)) return rejectUpgrade(socket, 401, "Unauthorized");
+    const deviceId = url.searchParams.get("device_id")?.trim() ?? "";
+    const code = (url.searchParams.get("code") ?? "").trim().toUpperCase();
+    if (!deviceId || !code) return rejectUpgrade(socket, 400, "Bad Request");
+    if (rateLimited("party-ws:" + deviceId, 30)) return rejectUpgrade(socket, 429, "Too Many Requests");
+
+    const caller = await callerOf(deviceId);
+    // Same gates as the REST snapshot: banned or signed-out callers never get a socket.
+    if (await getBan({ deviceId, userId: caller.userId, email: caller.email })) {
+      return rejectUpgrade(socket, 403, "Forbidden");
+    }
+    if (!caller.email?.trim()) return rejectUpgrade(socket, 403, "Forbidden");
+
+    // Subscribing only: the caller must already be a member of a live room (joining is the
+    // REST call's job). One 404 for both "no room" and "not a member".
+    const snapshot = await partySocketSnapshot(code, caller);
+    if (!snapshot) return rejectUpgrade(socket, 404, "Not Found");
+
+    let set = roomSockets.get(code);
+    if (!set) {
+      set = new Set<SocketEntry>();
+      roomSockets.set(code, set);
+    }
+    const roomSet = set;
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const entry: SocketEntry = { ws, code, caller, alive: true };
+      allSockets.add(entry);
+      roomSet.add(entry);
+      const drop = () => {
+        allSockets.delete(entry);
+        roomSet.delete(entry);
+        if (roomSet.size === 0) roomSockets.delete(code);
+      };
+      const touch = () => {
+        entry.alive = true;
+        void touchPartyMember(code, caller).catch((e) => console.error("party presence touch failed:", e));
+      };
+      ws.on("pong", touch);
+      ws.on("message", touch);
+      ws.on("close", drop);
+      ws.on("error", () => drop());
+      ws.send(JSON.stringify(snapshot));
+    });
+  } catch (err) {
+    console.error("party socket upgrade failed:", err);
+    socket.destroy();
+  }
+});
+
 const port = Number(process.env.PORT ?? 3000) || 3000;
 server.listen(port, "0.0.0.0", () => {
   console.log(`spotineil-party listening on port ${port}`);
@@ -449,6 +573,9 @@ function shutdown(signal: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`received ${signal}, shutting down`);
+  clearInterval(pingTimer);
+  for (const entry of [...allSockets]) entry.ws.close(1001, "shutting down");
+  wss.close();
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
   server.close(() => {

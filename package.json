@@ -12,11 +12,13 @@
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "pg": "^8.23.1"
+    "pg": "^8.23.1",
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
     "typescript": "^5.7.2"
   }
 }

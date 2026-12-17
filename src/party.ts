@@ -45,6 +45,8 @@ export type PartySnapshot = {
   is_playing: boolean;
   server_time: number;
   server_now: number;
+  /** Goes up on every accepted room change; phones drop socket snapshots older than the last one they applied. */
+  revision: number;
   member_count: number;
   host_present: boolean;
   require_approval: boolean;
@@ -85,6 +87,7 @@ type PartyRoomRow = {
   require_approval: number;
   theme: string;
   is_public: number;
+  revision: number;
   state_at: string | null;
   state_user_id: string | null;
   created_at: string;
@@ -144,7 +147,7 @@ async function freshCode(): Promise<string> {
 async function loadRoom(code: string): Promise<PartyRoomRow | undefined> {
   return row<PartyRoomRow>(
     `SELECT code, name, host_user_id, is_live, current_index, position_ms, is_playing,
-            require_approval, theme, is_public, state_at, state_user_id, created_at, updated_at, host_seen_at
+            require_approval, theme, is_public, revision, state_at, state_user_id, created_at, updated_at, host_seen_at
      FROM party_rooms WHERE code = $1`,
     [code],
   );
@@ -218,6 +221,8 @@ export async function sweepEmptyPartyRooms(): Promise<number> {
     await transaction(async (c) => {
       await deleteRoomRows(c, room.code);
     });
+    // Any socket still attached to the swept room is closed by the broadcaster.
+    notifyPartyChange(room.code);
   }
   return stale.length;
 }
@@ -231,7 +236,7 @@ async function ensureMember(
   room: PartyRoomRow,
   caller: Caller,
   name?: string | null,
-): Promise<"member" | "full"> {
+): Promise<"member" | "joined" | "full"> {
   const at = nowIso();
   const clean = name?.trim().slice(0, 120) || null;
   const host = isHost(room, caller);
@@ -261,7 +266,11 @@ async function ensureMember(
      ON CONFLICT (code, user_id) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
     [code, caller.userId, clean ?? caller.name, host ? 1 : 0, at],
   );
-  return "member";
+  // A brand-new member changes the room for everyone else (the member list), so the
+  // revision goes up here — every caller of ensureMember gets that for free.
+  await bumpRevision(code);
+  notifyPartyChange(code);
+  return "joined";
 }
 
 async function refreshMember(code: string, userId: string) {
@@ -285,7 +294,37 @@ async function appendToQueue(code: string, trackJson: string, addedBy: string): 
 }
 
 async function bumpRoom(code: string) {
-  await run("UPDATE party_rooms SET updated_at = $1 WHERE code = $2", [nowIso(), code]);
+  await run("UPDATE party_rooms SET updated_at = $1, revision = revision + 1 WHERE code = $2", [nowIso(), code]);
+}
+
+/** Revision only: for accepted changes that do not touch `updated_at` (chat, requests, leave). */
+async function bumpRevision(code: string) {
+  await run("UPDATE party_rooms SET revision = revision + 1 WHERE code = $1", [code]);
+}
+
+/**
+ * Change notifications for the WebSocket broadcaster (server.ts): fired after a mutation has
+ * been written, with the room code. Listeners must not throw (guarded anyway) and must not
+ * call back into mutations — building a snapshot for broadcast is read-only.
+ */
+export type PartyChangeListener = (code: string) => void;
+const changeListeners = new Set<PartyChangeListener>();
+
+export function onPartyChange(listener: PartyChangeListener): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
+
+function notifyPartyChange(code: string) {
+  for (const listener of changeListeners) {
+    try {
+      listener(code);
+    } catch (e) {
+      console.error("party change listener failed:", e);
+    }
+  }
 }
 
 type HostCheck = { room: PartyRoomRow } | { fail: PartyFail };
@@ -337,6 +376,7 @@ export async function createPartyRoom(
           [code, caller.userId, hostName, at],
         );
       });
+      notifyPartyChange(code);
       const snapshot = await partySnapshot(code, caller);
       if (!snapshot) throw new Error("party room vanished right after create");
       return snapshot;
@@ -367,10 +407,36 @@ export async function joinPartyRoom(code: string, caller: Caller, name: string |
  */
 export async function partySnapshot(code: string, caller: Caller): Promise<PartySnapshot | null> {
   await sweepEmptyPartyRooms();
-  const room = await loadLiveRoom(code);
+  let room = await loadLiveRoom(code);
   if (!room) return null;
 
   const joined = await ensureMember(code, room, caller);
+  // A new member bumped the revision inside ensureMember; reload so this answer carries it.
+  if (joined === "joined") room = (await loadLiveRoom(code)) ?? room;
+  return buildPartySnapshot(room, caller, joined !== "full");
+}
+
+/**
+ * The snapshot for a connected WebSocket: the caller must already be a member (subscribing
+ * never joins), presence is refreshed, and nothing sweeps or notifies — broadcasters call
+ * this per socket, so it stays a pure read plus the caller's own presence touch.
+ */
+export async function partySocketSnapshot(code: string, caller: Caller): Promise<PartySnapshot | null> {
+  const room = await loadLiveRoom(code);
+  if (!room) return null;
+  const member = await memberRow(code, caller.userId);
+  if (!member) return null;
+  await refreshMember(code, caller.userId);
+  return buildPartySnapshot(room, caller, true);
+}
+
+/** Presence touch for a connected socket (its pong arrived), so the member stays listed. */
+export async function touchPartyMember(code: string, caller: Caller): Promise<void> {
+  await refreshMember(code, caller.userId);
+}
+
+async function buildPartySnapshot(room: PartyRoomRow, caller: Caller, isMember: boolean): Promise<PartySnapshot> {
+  const code = room.code;
 
   const tracks = await rows<{ json: string }>(
     "SELECT json FROM party_queue WHERE code = $1 ORDER BY position ASC, added_at ASC",
@@ -424,13 +490,14 @@ export async function partySnapshot(code: string, caller: Caller): Promise<Party
     name: room.name,
     host_user_id: room.host_user_id,
     you_are_host: isHost(room, caller),
-    can_control: joined === "member" && !isHost(room, caller) && Number(room.require_approval) === 0,
+    can_control: isMember && !isHost(room, caller) && Number(room.require_approval) === 0,
     tracks: tracks.map((t) => t.json),
     current_index: Number(room.current_index) || 0,
     position_ms: Number(room.position_ms) || 0,
     is_playing: Number(room.is_playing) !== 0,
     server_time: anchor,
     server_now: now,
+    revision: Number(room.revision) || 1,
     member_count: members.length,
     host_present: Number.isFinite(hostSeen) && hostSeen >= now - HOST_WINDOW_MS,
     require_approval: Number(room.require_approval) !== 0,
@@ -486,10 +553,11 @@ export async function pushPartyState(
     const member = await memberRow(code, caller.userId);
     if (!member) return { ok: false, status: 403, error: "join first" };
     await run(
-      "UPDATE party_rooms SET current_index = $1, is_playing = $2, position_ms = $3, is_live = 1, updated_at = $4, state_at = $4, state_user_id = $5 WHERE code = $6",
+      "UPDATE party_rooms SET current_index = $1, is_playing = $2, position_ms = $3, is_live = 1, updated_at = $4, state_at = $4, state_user_id = $5, revision = revision + 1 WHERE code = $6",
       [currentIndex, isPlaying ? 1 : 0, positionMs, at, caller.userId, code],
     );
     await refreshMember(code, caller.userId);
+    notifyPartyChange(code);
     return { ok: true, server_time: epoch };
   }
 
@@ -506,10 +574,11 @@ export async function pushPartyState(
   }
 
   await run(
-    "UPDATE party_rooms SET current_index = $1, is_playing = $2, position_ms = $3, is_live = 1, updated_at = $4, host_seen_at = $4, state_at = $4, state_user_id = $5 WHERE code = $6",
+    "UPDATE party_rooms SET current_index = $1, is_playing = $2, position_ms = $3, is_live = 1, updated_at = $4, host_seen_at = $4, state_at = $4, state_user_id = $5, revision = revision + 1 WHERE code = $6",
     [currentIndex, isPlaying ? 1 : 0, positionMs, at, caller.userId, code],
   );
   await ensureMember(code, room, caller);
+  notifyPartyChange(code);
   return { ok: true, server_time: epoch };
 }
 
@@ -531,8 +600,9 @@ export async function replacePartyQueue(
         [id(), code, index, track, caller.userId, at],
       );
     }
-    await c.query("UPDATE party_rooms SET updated_at = $1 WHERE code = $2", [at, code]);
+    await c.query("UPDATE party_rooms SET updated_at = $1, revision = revision + 1 WHERE code = $2", [at, code]);
   });
+  notifyPartyChange(code);
 
   const snapshot = await partySnapshot(code, caller);
   if (!snapshot) return { ok: false, status: 404, error: "not found" };
@@ -562,6 +632,7 @@ export async function appendPartyTrack(
   const added = await appendToQueue(code, trackJson, caller.userId);
   if (!added) return { ok: false, status: 409, error: "queue full" };
   await bumpRoom(code);
+  notifyPartyChange(code);
   const snapshot = await partySnapshot(code, caller);
   if (!snapshot) return { ok: false, status: 404, error: "not found" };
   return { ok: true, snapshot };
@@ -587,12 +658,17 @@ export async function sendPartyMessage(
 
   const name = member.name ?? caller.name ?? null;
   const client = clientId?.trim().slice(0, 100) || null;
-  await run(
+  const added = await run(
     `INSERT INTO party_messages (id, code, user_id, name, text, client_id, created_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7)
      ON CONFLICT DO NOTHING`,
     [id(), code, caller.userId, name, clean, client, nowIso()],
   );
+  // A retry with the same client_id inserts nothing and must not move the revision.
+  if (added > 0) {
+    await bumpRevision(code);
+    notifyPartyChange(code);
+  }
 
   const snapshot = await partySnapshot(code, caller);
   if (!snapshot) return { ok: false, status: 404, error: "not found" };
@@ -636,7 +712,7 @@ export async function requestPartyTrack(
 
   if (cleanTheme) {
     if (autoApprove) {
-      await run("UPDATE party_rooms SET theme = $1, updated_at = $2 WHERE code = $3", [cleanTheme, at, code]);
+      await run("UPDATE party_rooms SET theme = $1, updated_at = $2, revision = revision + 1 WHERE code = $3", [cleanTheme, at, code]);
       await run(
         `INSERT INTO party_requests (id, code, user_id, name, track_json, kind, theme, status, created_at, decided_at, decided_by)
          VALUES ($1,$2,$3,$4,'','theme',$5,'approved',$6,$6,$3)`,
@@ -648,7 +724,9 @@ export async function requestPartyTrack(
          VALUES ($1,$2,$3,$4,'','theme',$5,'pending',$6)`,
         [id(), code, caller.userId, name, cleanTheme, at],
       );
+      await bumpRevision(code);
     }
+    notifyPartyChange(code);
     const snapshot = await partySnapshot(code, caller);
     if (!snapshot) return { ok: false, status: 404, error: "not found" };
     return { ok: true, snapshot };
@@ -670,7 +748,9 @@ export async function requestPartyTrack(
        VALUES ($1,$2,$3,$4,$5,'pending',$6)`,
       [id(), code, caller.userId, name, track, at],
     );
+    await bumpRevision(code);
   }
+  notifyPartyChange(code);
 
   const snapshot = await partySnapshot(code, caller);
   if (!snapshot) return { ok: false, status: 404, error: "not found" };
@@ -698,7 +778,7 @@ export async function decidePartyRequest(
     if (approve && (request.kind ?? "song") === "theme") {
       // A look change: update the room theme, never the queue. `state_at` stays put.
       if (request.theme) {
-        await run("UPDATE party_rooms SET theme = $1, updated_at = $2 WHERE code = $3", [request.theme, at, code]);
+        await run("UPDATE party_rooms SET theme = $1, updated_at = $2, revision = revision + 1 WHERE code = $3", [request.theme, at, code]);
       }
       await run(
         "UPDATE party_requests SET status = 'approved', decided_at = $1, decided_by = $2 WHERE id = $3",
@@ -717,7 +797,11 @@ export async function decidePartyRequest(
         "UPDATE party_requests SET status = 'declined', decided_at = $1, decided_by = $2 WHERE id = $3",
         [at, caller.userId, requestId],
       );
+      await bumpRevision(code);
     }
+    // One broadcast for the decision (approve/decline, song/theme); a repeat decision
+    // above changed nothing and stays silent.
+    notifyPartyChange(code);
   }
 
   const snapshot = await partySnapshot(code, caller);
@@ -752,7 +836,7 @@ export async function updatePartySettings(
   await run(
     `UPDATE party_rooms SET require_approval = COALESCE($1, require_approval),
             theme = COALESCE($2, theme), name = COALESCE($3, name),
-            is_public = COALESCE($4, is_public), updated_at = $5 WHERE code = $6`,
+            is_public = COALESCE($4, is_public), updated_at = $5, revision = revision + 1 WHERE code = $6`,
     [
       requireApproval == null ? null : requireApproval ? 1 : 0,
       theme ?? null,
@@ -762,6 +846,7 @@ export async function updatePartySettings(
       code,
     ],
   );
+  notifyPartyChange(code);
 
   const snapshot = await partySnapshot(code, caller);
   if (!snapshot) return { ok: false, status: 404, error: "not found" };
@@ -770,7 +855,11 @@ export async function updatePartySettings(
 
 /** Leaves the room. The room, its queue, chat and requests all stay. */
 export async function leavePartyRoom(code: string, caller: Caller): Promise<{ ok: true }> {
-  await run("DELETE FROM party_members WHERE code = $1 AND user_id = $2", [code, caller.userId]);
+  const removed = await run("DELETE FROM party_members WHERE code = $1 AND user_id = $2", [code, caller.userId]);
+  if (removed > 0) {
+    await bumpRevision(code);
+    notifyPartyChange(code);
+  }
   return { ok: true };
 }
 
@@ -782,6 +871,8 @@ export async function endParty(code: string, caller: Caller): Promise<{ ok: true
   await transaction(async (c) => {
     await deleteRoomRows(c, code);
   });
+  // The room is gone: the broadcaster finds no snapshot and closes every socket in it.
+  notifyPartyChange(code);
   return { ok: true };
 }
 
