@@ -1,0 +1,887 @@
+import { randomInt } from "node:crypto";
+import type { Caller } from "./auth";
+import { id, nowIso, row, rows, run, transaction } from "./db";
+
+/**
+ * Listen parties: one host phone plays, everyone in the room follows the same queue and
+ * position. Signed-in (Google) accounts only. Rooms can be public, carry chat, song and
+ * theme requests and host settings, cap at 100 people, and end when the host ends them or
+ * nobody checks in for 60 seconds. With approval off, member guests may drive playback.
+ */
+
+export type { Caller };
+
+export type PartyFail = { ok: false; status: number; error: string };
+
+export type PartyMemberView = { name: string; is_host: boolean; last_seen_at: string };
+
+export type PartyMessageView = {
+  id: string;
+  client_id: string | null;
+  name: string;
+  text: string;
+  mine: boolean;
+};
+
+export type PartyRequestView = {
+  id: string;
+  name: string;
+  track: string;
+  kind: string;
+  theme: string | null;
+  status: "pending" | "approved" | "declined";
+  mine: boolean;
+};
+
+export type PartySnapshot = {
+  code: string;
+  name: string;
+  host_user_id: string;
+  you_are_host: boolean;
+  can_control: boolean;
+  tracks: string[];
+  current_index: number;
+  position_ms: number;
+  is_playing: boolean;
+  server_time: number;
+  server_now: number;
+  member_count: number;
+  host_present: boolean;
+  require_approval: boolean;
+  theme: string;
+  is_public: boolean;
+  members: PartyMemberView[];
+  messages: PartyMessageView[];
+  requests: PartyRequestView[];
+};
+
+export type JoinPartyResult =
+  | { status: "not_found" }
+  | { status: "full" }
+  | { status: "google_required" }
+  | { status: "joined"; snapshot: PartySnapshot };
+
+export type PublicPartyView = {
+  code: string;
+  name: string;
+  member_count: number;
+  theme: string;
+  is_playing: boolean;
+  track: string | null;
+  current_index: number;
+  position_ms: number;
+  server_time: number;
+  server_now: number;
+};
+
+type PartyRoomRow = {
+  code: string;
+  name: string;
+  host_user_id: string;
+  is_live: number;
+  current_index: number;
+  position_ms: number;
+  is_playing: number;
+  require_approval: number;
+  theme: string;
+  is_public: number;
+  state_at: string | null;
+  state_user_id: string | null;
+  created_at: string;
+  updated_at: string;
+  host_seen_at: string;
+};
+
+/** A member counts as present while this young. */
+const MEMBER_WINDOW_MS = 45_000;
+/** A room with nobody checked in for this long ends. */
+const EMPTY_ROOM_MS = 60_000;
+/** The host pushes every ~2 s, so 15 s of quiet means the phone is likely gone. */
+const HOST_WINDOW_MS = 15_000;
+/** After a controlling guest pushes state, host pushes are ignored for this long. */
+const GUEST_CONTROL_WINDOW_MS = 10_000;
+const MAX_MEMBERS = 100;
+const MAX_QUEUE = 500;
+const MAX_CHAT = 300;
+const MAX_MESSAGES = 200;
+const MAX_REQUESTS = 100;
+
+export const PARTY_THEMES = [
+  "disco",
+  "neon",
+  "sunset",
+  "retro",
+  "chill",
+  "mono",
+  "ocean",
+  "galaxy",
+  "forest",
+  "candy",
+  "fire",
+  "aurora",
+] as const;
+export type PartyTheme = (typeof PARTY_THEMES)[number];
+
+/** Code alphabet without look-alikes (no O/0, I/1) — same as shared playlists, so codes never clash. */
+const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function makeCode(length = 6) {
+  let out = "";
+  for (let i = 0; i < length; i += 1) out += ALPHABET[randomInt(ALPHABET.length)];
+  return out;
+}
+
+async function freshCode(): Promise<string> {
+  for (let tries = 0; tries < 8; tries += 1) {
+    const code = makeCode();
+    const room = await row<{ code: string }>("SELECT code FROM party_rooms WHERE code = $1", [code]);
+    const playlist = await row<{ code: string }>("SELECT code FROM shared_playlists WHERE code = $1", [code]);
+    if (!room && !playlist) return code;
+  }
+  return makeCode(8);
+}
+
+async function loadRoom(code: string): Promise<PartyRoomRow | undefined> {
+  return row<PartyRoomRow>(
+    `SELECT code, name, host_user_id, is_live, current_index, position_ms, is_playing,
+            require_approval, theme, is_public, state_at, state_user_id, created_at, updated_at, host_seen_at
+     FROM party_rooms WHERE code = $1`,
+    [code],
+  );
+}
+
+/**
+ * The room if it exists and was not ended. Rooms end on an explicit End party (DELETE)
+ * or by the empty-room sweep once nobody has checked in for 60 seconds.
+ */
+async function loadLiveRoom(code: string): Promise<PartyRoomRow | null> {
+  const room = await loadRoom(code);
+  if (!room) return null;
+  if (Number(room.is_live) === 0) return null;
+  return room;
+}
+
+const isHost = (room: PartyRoomRow, caller: Caller) => room.host_user_id === caller.userId;
+
+/** Parties are for signed-in accounts only; guest device rows have no email. */
+const hasGoogleAccount = (caller: Caller) => Boolean(caller.email?.trim());
+const GOOGLE_REQUIRED: PartyFail = { ok: false, status: 403, error: "google_required" };
+
+async function memberRow(code: string, userId: string) {
+  return row<{ name: string | null; is_host: number; last_seen_at: string }>(
+    "SELECT name, is_host, last_seen_at FROM party_members WHERE code = $1 AND user_id = $2",
+    [code, userId],
+  );
+}
+
+/**
+ * The playback anchor: when the host last reported playback (`state_at`, falling back to
+ * `updated_at` for rooms created before the column existed). Queue edits bump `updated_at`
+ * but never this, so guests' projected position does not jump backwards.
+ */
+function stateEpoch(room: { state_at: string | null; updated_at: string }): number {
+  const parsed = Date.parse(room.state_at ?? room.updated_at);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/** Deletes everything a room owns, in end-party order. Runs inside the caller's transaction. */
+async function deleteRoomRows(
+  c: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+  code: string,
+) {
+  await c.query("DELETE FROM party_messages WHERE code = $1", [code]);
+  await c.query("DELETE FROM party_requests WHERE code = $1", [code]);
+  await c.query("DELETE FROM party_queue WHERE code = $1", [code]);
+  await c.query("DELETE FROM party_members WHERE code = $1", [code]);
+  await c.query("DELETE FROM party_rooms WHERE code = $1", [code]);
+}
+
+/**
+ * Ends rooms nobody has checked into for 60 seconds (created more than 60 seconds ago, so
+ * a just-created room is never raced). Lazy by design: party polls refresh the caller's
+ * member row, so an active room is never swept. Returns how many rooms were ended.
+ */
+export async function sweepEmptyPartyRooms(): Promise<number> {
+  const cutoff = new Date(Date.now() - EMPTY_ROOM_MS).toISOString();
+  const stale = await rows<{ code: string }>(
+    `SELECT r.code
+     FROM party_rooms r
+     WHERE r.is_live = 1 AND r.created_at < $1
+       AND NOT EXISTS (
+         SELECT 1 FROM party_members m
+         WHERE m.code = r.code AND m.last_seen_at >= $1
+       )
+     ORDER BY r.created_at ASC`,
+    [cutoff],
+  );
+  for (const room of stale) {
+    await transaction(async (c) => {
+      await deleteRoomRows(c, room.code);
+    });
+  }
+  return stale.length;
+}
+
+/**
+ * Inserts or refreshes a member. The host is always allowed; a new guest is refused once the
+ * room has 100 rows. Returns "full" without inserting, so snapshot polls can quietly skip it.
+ */
+async function ensureMember(
+  code: string,
+  room: PartyRoomRow,
+  caller: Caller,
+  name?: string | null,
+): Promise<"member" | "full"> {
+  const at = nowIso();
+  const clean = name?.trim().slice(0, 120) || null;
+  const host = isHost(room, caller);
+  const existing = await memberRow(code, caller.userId);
+
+  if (existing) {
+    await run(
+      `UPDATE party_members SET last_seen_at = $1, name = COALESCE($2, name), is_host = CASE WHEN $3 THEN 1 ELSE is_host END
+       WHERE code = $4 AND user_id = $5`,
+      [at, clean, host, code, caller.userId],
+    );
+    return "member";
+  }
+
+  if (!host) {
+    // Stale rows must not lock anyone out: drop members unseen for the empty-room window
+    // before counting seats.
+    const pruneCutoff = new Date(Date.now() - EMPTY_ROOM_MS).toISOString();
+    await run("DELETE FROM party_members WHERE code = $1 AND last_seen_at < $2", [code, pruneCutoff]);
+    const count = await row<{ n: number }>("SELECT COUNT(*)::int AS n FROM party_members WHERE code = $1", [code]);
+    if ((count?.n ?? 0) >= MAX_MEMBERS) return "full";
+  }
+
+  await run(
+    `INSERT INTO party_members (code, user_id, name, is_host, joined_at, last_seen_at)
+     VALUES ($1,$2,$3,$4,$5,$5)
+     ON CONFLICT (code, user_id) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at`,
+    [code, caller.userId, clean ?? caller.name, host ? 1 : 0, at],
+  );
+  return "member";
+}
+
+async function refreshMember(code: string, userId: string) {
+  await run("UPDATE party_members SET last_seen_at = $1 WHERE code = $2 AND user_id = $3", [
+    nowIso(),
+    code,
+    userId,
+  ]);
+}
+
+/** Appends a song at the end, refusing to go past 500. True when the row was added. */
+async function appendToQueue(code: string, trackJson: string, addedBy: string): Promise<boolean> {
+  const added = await run(
+    `INSERT INTO party_queue (id, code, position, json, added_by, added_at)
+     SELECT $1,$2,COALESCE(MAX(position), -1) + 1,$3,$4,$5
+     FROM party_queue WHERE code = $2
+     HAVING COUNT(*) < ${MAX_QUEUE}`,
+    [id(), code, trackJson, addedBy, nowIso()],
+  );
+  return added > 0;
+}
+
+async function bumpRoom(code: string) {
+  await run("UPDATE party_rooms SET updated_at = $1 WHERE code = $2", [nowIso(), code]);
+}
+
+type HostCheck = { room: PartyRoomRow } | { fail: PartyFail };
+
+/** The room plus proof the caller hosts it, or the error the route should answer with. */
+async function hostRoom(code: string, caller: Caller): Promise<HostCheck> {
+  const room = await loadLiveRoom(code);
+  if (!room) return { fail: { ok: false, status: 404, error: "not found" } };
+  if (!isHost(room, caller)) return { fail: { ok: false, status: 403, error: "host only" } };
+  return { room };
+}
+
+/**
+ * Makes a room from the host's current queue and playback state. Retries if the code was taken.
+ * Signed-in (Google) accounts only; `memberName` is the host's in-room display name.
+ */
+export async function createPartyRoom(
+  name: string,
+  tracks: string[],
+  caller: Caller,
+  isPlaying: boolean,
+  positionMs: number,
+  isPublic = false,
+  memberName: string | null = null,
+): Promise<PartySnapshot | PartyFail> {
+  if (!hasGoogleAccount(caller)) return GOOGLE_REQUIRED;
+  await sweepEmptyPartyRooms();
+  const roomName = name.trim().slice(0, 120) || "My party";
+  const hostName = memberName?.trim().slice(0, 120) || caller.name;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const code = await freshCode();
+    const at = nowIso();
+    try {
+      await transaction(async (c) => {
+        await c.query(
+          `INSERT INTO party_rooms (code, name, host_user_id, is_live, current_index, position_ms, is_playing, require_approval, theme, is_public, state_at, state_user_id, created_at, updated_at, host_seen_at)
+           VALUES ($1,$2,$3,1,0,$4,$5,1,'disco',$7,$6,$3,$6,$6,$6)`,
+          [code, roomName, caller.userId, positionMs, isPlaying ? 1 : 0, at, isPublic ? 1 : 0],
+        );
+        for (const [index, track] of tracks.slice(0, MAX_QUEUE).entries()) {
+          await c.query(
+            "INSERT INTO party_queue (id, code, position, json, added_by, added_at) VALUES ($1,$2,$3,$4,$5,$6)",
+            [id(), code, index, track, caller.userId, at],
+          );
+        }
+        await c.query(
+          "INSERT INTO party_members (code, user_id, name, is_host, joined_at, last_seen_at) VALUES ($1,$2,$3,1,$4,$4)",
+          [code, caller.userId, hostName, at],
+        );
+      });
+      const snapshot = await partySnapshot(code, caller);
+      if (!snapshot) throw new Error("party room vanished right after create");
+      return snapshot;
+    } catch (e) {
+      lastError = e;
+      if ((e as { code?: string })?.code !== "23505") throw e;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("could not create party room");
+}
+
+/** Joins (or refreshes) a member. Distinguishes a missing room from a full one. Signed-in only. */
+export async function joinPartyRoom(code: string, caller: Caller, name: string | null): Promise<JoinPartyResult> {
+  if (!hasGoogleAccount(caller)) return { status: "google_required" };
+  await sweepEmptyPartyRooms();
+  const room = await loadLiveRoom(code);
+  if (!room) return { status: "not_found" };
+  const joined = await ensureMember(code, room, caller, name);
+  if (joined === "full") return { status: "full" };
+  const snapshot = await partySnapshot(code, caller);
+  if (!snapshot) return { status: "not_found" };
+  return { status: "joined", snapshot };
+}
+
+/**
+ * The room as it is now, or null when it is missing or ended. Reading it marks the caller
+ * present; a non-member polling a full room is not inserted and still gets the snapshot.
+ */
+export async function partySnapshot(code: string, caller: Caller): Promise<PartySnapshot | null> {
+  await sweepEmptyPartyRooms();
+  const room = await loadLiveRoom(code);
+  if (!room) return null;
+
+  const joined = await ensureMember(code, room, caller);
+
+  const tracks = await rows<{ json: string }>(
+    "SELECT json FROM party_queue WHERE code = $1 ORDER BY position ASC, added_at ASC",
+    [code],
+  );
+  const since = new Date(Date.now() - MEMBER_WINDOW_MS).toISOString();
+  const members = await rows<{
+    name: string | null;
+    display_name: string | null;
+    email: string | null;
+    is_host: number;
+    last_seen_at: string;
+  }>(
+    `SELECT m.name, u.display_name, u.email, m.is_host, m.last_seen_at
+     FROM party_members m LEFT JOIN users u ON u.id = m.user_id
+     WHERE m.code = $1 AND m.last_seen_at >= $2
+     ORDER BY m.is_host DESC, m.joined_at ASC`,
+    [code, since],
+  );
+
+  const recentMessages = await rows<{
+    id: string;
+    user_id: string;
+    name: string | null;
+    text: string;
+    client_id: string | null;
+  }>(
+    `SELECT id, user_id, name, text, client_id FROM party_messages
+     WHERE code = $1 ORDER BY created_at DESC, id DESC LIMIT ${MAX_MESSAGES}`,
+    [code],
+  );
+  const recentRequests = await rows<{
+    id: string;
+    user_id: string;
+    name: string | null;
+    track_json: string;
+    kind: string | null;
+    theme: string | null;
+    status: string;
+  }>(
+    `SELECT id, user_id, name, track_json, kind, theme, status FROM party_requests
+     WHERE code = $1 ORDER BY created_at DESC, id DESC LIMIT ${MAX_REQUESTS}`,
+    [code],
+  );
+
+  const now = Date.now();
+  const anchor = stateEpoch(room);
+  const hostSeen = Date.parse(room.host_seen_at);
+  return {
+    code: room.code,
+    name: room.name,
+    host_user_id: room.host_user_id,
+    you_are_host: isHost(room, caller),
+    can_control: joined === "member" && !isHost(room, caller) && Number(room.require_approval) === 0,
+    tracks: tracks.map((t) => t.json),
+    current_index: Number(room.current_index) || 0,
+    position_ms: Number(room.position_ms) || 0,
+    is_playing: Number(room.is_playing) !== 0,
+    server_time: anchor,
+    server_now: now,
+    member_count: members.length,
+    host_present: Number.isFinite(hostSeen) && hostSeen >= now - HOST_WINDOW_MS,
+    require_approval: Number(room.require_approval) !== 0,
+    theme: room.theme || "disco",
+    is_public: Number(room.is_public) !== 0,
+    members: members.map((m) => ({
+      name: m.name ?? m.display_name ?? m.email ?? "Guest",
+      is_host: Number(m.is_host) !== 0,
+      last_seen_at: m.last_seen_at,
+    })),
+    messages: recentMessages.reverse().map((m) => ({
+      id: m.id,
+      client_id: m.client_id,
+      name: m.name ?? "Guest",
+      text: m.text,
+      mine: m.user_id === caller.userId,
+    })),
+    requests: recentRequests.reverse().map((r) => ({
+      id: r.id,
+      name: r.name ?? "Guest",
+      track: r.track_json,
+      kind: r.kind ?? "song",
+      theme: r.theme ?? null,
+      status: r.status === "approved" || r.status === "declined" ? r.status : "pending",
+      mine: r.user_id === caller.userId,
+    })),
+  };
+}
+
+/**
+ * A playback heartbeat: queue position and play state everyone else should follow.
+ * The host pushes normally. A member guest may also push while the room has approval
+ * off (open control); the last pusher is recorded in `state_user_id`. For 10 seconds
+ * after a guest push, host pushes only refresh `host_seen_at`, so the host phone's
+ * report loop cannot undo a guest's pause/next/seek before others see it.
+ */
+export async function pushPartyState(
+  code: string,
+  caller: Caller,
+  currentIndex: number,
+  isPlaying: boolean,
+  positionMs: number,
+): Promise<{ ok: true; server_time: number } | PartyFail> {
+  const room = await loadLiveRoom(code);
+  if (!room) return { ok: false, status: 404, error: "not found" };
+
+  const at = nowIso();
+  const parsedAt = Date.parse(at);
+  const epoch = Number.isFinite(parsedAt) ? parsedAt : 0;
+
+  if (!isHost(room, caller)) {
+    if (Number(room.require_approval) !== 0) return { ok: false, status: 403, error: "host only" };
+    const member = await memberRow(code, caller.userId);
+    if (!member) return { ok: false, status: 403, error: "join first" };
+    await run(
+      "UPDATE party_rooms SET current_index = $1, is_playing = $2, position_ms = $3, is_live = 1, updated_at = $4, state_at = $4, state_user_id = $5 WHERE code = $6",
+      [currentIndex, isPlaying ? 1 : 0, positionMs, at, caller.userId, code],
+    );
+    await refreshMember(code, caller.userId);
+    return { ok: true, server_time: epoch };
+  }
+
+  const lastStateAt = room.state_at ? Date.parse(room.state_at) : NaN;
+  const guestPushedRecently =
+    Boolean(room.state_user_id) &&
+    room.state_user_id !== room.host_user_id &&
+    Number.isFinite(lastStateAt) &&
+    Date.now() - lastStateAt < GUEST_CONTROL_WINDOW_MS;
+  if (guestPushedRecently) {
+    await run("UPDATE party_rooms SET host_seen_at = $1 WHERE code = $2", [at, code]);
+    await ensureMember(code, room, caller);
+    return { ok: true, server_time: Number.isFinite(lastStateAt) ? lastStateAt : 0 };
+  }
+
+  await run(
+    "UPDATE party_rooms SET current_index = $1, is_playing = $2, position_ms = $3, is_live = 1, updated_at = $4, host_seen_at = $4, state_at = $4, state_user_id = $5 WHERE code = $6",
+    [currentIndex, isPlaying ? 1 : 0, positionMs, at, caller.userId, code],
+  );
+  await ensureMember(code, room, caller);
+  return { ok: true, server_time: epoch };
+}
+
+/** Takes the whole queue from the host. Host only. */
+export async function replacePartyQueue(
+  code: string,
+  caller: Caller,
+  tracks: string[],
+): Promise<{ ok: true; snapshot: PartySnapshot } | PartyFail> {
+  const check = await hostRoom(code, caller);
+  if ("fail" in check) return check.fail;
+
+  const at = nowIso();
+  await transaction(async (c) => {
+    await c.query("DELETE FROM party_queue WHERE code = $1", [code]);
+    for (const [index, track] of tracks.slice(0, MAX_QUEUE).entries()) {
+      await c.query(
+        "INSERT INTO party_queue (id, code, position, json, added_by, added_at) VALUES ($1,$2,$3,$4,$5,$6)",
+        [id(), code, index, track, caller.userId, at],
+      );
+    }
+    await c.query("UPDATE party_rooms SET updated_at = $1 WHERE code = $2", [at, code]);
+  });
+
+  const snapshot = await partySnapshot(code, caller);
+  if (!snapshot) return { ok: false, status: 404, error: "not found" };
+  return { ok: true, snapshot };
+}
+
+/**
+ * One song added at the end, by the host — or by a member guest while the room has
+ * approval off (open control). Otherwise guests must use a request, so approval cannot
+ * be bypassed; the host's own picks normally arrive through the full `tracks` replace.
+ */
+export async function appendPartyTrack(
+  code: string,
+  caller: Caller,
+  trackJson: string,
+): Promise<{ ok: true; snapshot: PartySnapshot } | PartyFail> {
+  const room = await loadLiveRoom(code);
+  if (!room) return { ok: false, status: 404, error: "not found" };
+
+  if (!isHost(room, caller)) {
+    if (Number(room.require_approval) !== 0) return { ok: false, status: 403, error: "host only" };
+    const member = await memberRow(code, caller.userId);
+    if (!member) return { ok: false, status: 403, error: "join first" };
+    await refreshMember(code, caller.userId);
+  }
+
+  const added = await appendToQueue(code, trackJson, caller.userId);
+  if (!added) return { ok: false, status: 409, error: "queue full" };
+  await bumpRoom(code);
+  const snapshot = await partySnapshot(code, caller);
+  if (!snapshot) return { ok: false, status: 404, error: "not found" };
+  return { ok: true, snapshot };
+}
+
+/** A chat message from a member. A repeated client_id is ignored, so retries do not duplicate. */
+export async function sendPartyMessage(
+  code: string,
+  caller: Caller,
+  text: string,
+  clientId: string | null,
+): Promise<{ ok: true; snapshot: PartySnapshot } | PartyFail> {
+  const room = await loadLiveRoom(code);
+  if (!room) return { ok: false, status: 404, error: "not found" };
+
+  const clean = text.trim();
+  if (!clean) return { ok: false, status: 400, error: "text is required" };
+  if (clean.length > MAX_CHAT) return { ok: false, status: 400, error: "text too long" };
+
+  const member = await memberRow(code, caller.userId);
+  if (!member) return { ok: false, status: 403, error: "join first" };
+  await refreshMember(code, caller.userId);
+
+  const name = member.name ?? caller.name ?? null;
+  const client = clientId?.trim().slice(0, 100) || null;
+  await run(
+    `INSERT INTO party_messages (id, code, user_id, name, text, client_id, created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
+     ON CONFLICT DO NOTHING`,
+    [id(), code, caller.userId, name, clean, client, nowIso()],
+  );
+
+  const snapshot = await partySnapshot(code, caller);
+  if (!snapshot) return { ok: false, status: 404, error: "not found" };
+  return { ok: true, snapshot };
+}
+
+/**
+ * A guest's request: a song (`trackJson`), or a room look change when `theme` is given.
+ * The host (or a room with approval off) gets it applied right away; otherwise it waits
+ * as pending until the host decides. Theme rows carry an empty `track_json` (the column
+ * is NOT NULL) and the look key in `theme`.
+ */
+export async function requestPartyTrack(
+  code: string,
+  caller: Caller,
+  trackJson: string,
+  theme: string | null = null,
+): Promise<{ ok: true; snapshot: PartySnapshot } | PartyFail> {
+  const room = await loadLiveRoom(code);
+  if (!room) return { ok: false, status: 404, error: "not found" };
+
+  let cleanTheme: string | null = null;
+  if (theme != null) {
+    cleanTheme = theme.trim();
+    if (!PARTY_THEMES.includes(cleanTheme as PartyTheme)) {
+      return { ok: false, status: 400, error: "theme must be one of " + PARTY_THEMES.join(", ") };
+    }
+  } else {
+    const track = trackJson.trim();
+    if (!track) return { ok: false, status: 400, error: "track is required" };
+    if (track.length > 4000) return { ok: false, status: 400, error: "track too large" };
+  }
+
+  const member = await memberRow(code, caller.userId);
+  if (!member) return { ok: false, status: 403, error: "join first" };
+  await refreshMember(code, caller.userId);
+
+  const name = member.name ?? caller.name ?? null;
+  const at = nowIso();
+  const autoApprove = isHost(room, caller) || Number(room.require_approval) === 0;
+
+  if (cleanTheme) {
+    if (autoApprove) {
+      await run("UPDATE party_rooms SET theme = $1, updated_at = $2 WHERE code = $3", [cleanTheme, at, code]);
+      await run(
+        `INSERT INTO party_requests (id, code, user_id, name, track_json, kind, theme, status, created_at, decided_at, decided_by)
+         VALUES ($1,$2,$3,$4,'','theme',$5,'approved',$6,$6,$3)`,
+        [id(), code, caller.userId, name, cleanTheme, at],
+      );
+    } else {
+      await run(
+        `INSERT INTO party_requests (id, code, user_id, name, track_json, kind, theme, status, created_at)
+         VALUES ($1,$2,$3,$4,'','theme',$5,'pending',$6)`,
+        [id(), code, caller.userId, name, cleanTheme, at],
+      );
+    }
+    const snapshot = await partySnapshot(code, caller);
+    if (!snapshot) return { ok: false, status: 404, error: "not found" };
+    return { ok: true, snapshot };
+  }
+
+  const track = trackJson.trim();
+  if (autoApprove) {
+    const added = await appendToQueue(code, track, caller.userId);
+    if (!added) return { ok: false, status: 409, error: "queue full" };
+    await run(
+      `INSERT INTO party_requests (id, code, user_id, name, track_json, status, created_at, decided_at, decided_by)
+       VALUES ($1,$2,$3,$4,$5,'approved',$6,$6,$3)`,
+      [id(), code, caller.userId, name, track, at],
+    );
+    await bumpRoom(code);
+  } else {
+    await run(
+      `INSERT INTO party_requests (id, code, user_id, name, track_json, status, created_at)
+       VALUES ($1,$2,$3,$4,$5,'pending',$6)`,
+      [id(), code, caller.userId, name, track, at],
+    );
+  }
+
+  const snapshot = await partySnapshot(code, caller);
+  if (!snapshot) return { ok: false, status: 404, error: "not found" };
+  return { ok: true, snapshot };
+}
+
+/** Host decision on a request. Deciding twice is a no-op, so a retry cannot append twice. */
+export async function decidePartyRequest(
+  code: string,
+  caller: Caller,
+  requestId: string,
+  approve: boolean,
+): Promise<{ ok: true; snapshot: PartySnapshot } | PartyFail> {
+  const check = await hostRoom(code, caller);
+  if ("fail" in check) return check.fail;
+
+  const request = await row<{ id: string; status: string; track_json: string; kind: string | null; theme: string | null }>(
+    "SELECT id, status, track_json, kind, theme FROM party_requests WHERE id = $1 AND code = $2",
+    [requestId, code],
+  );
+  if (!request) return { ok: false, status: 404, error: "not found" };
+
+  const at = nowIso();
+  if (request.status === "pending") {
+    if (approve && (request.kind ?? "song") === "theme") {
+      // A look change: update the room theme, never the queue. `state_at` stays put.
+      if (request.theme) {
+        await run("UPDATE party_rooms SET theme = $1, updated_at = $2 WHERE code = $3", [request.theme, at, code]);
+      }
+      await run(
+        "UPDATE party_requests SET status = 'approved', decided_at = $1, decided_by = $2 WHERE id = $3",
+        [at, caller.userId, requestId],
+      );
+    } else if (approve) {
+      const added = await appendToQueue(code, request.track_json, caller.userId);
+      if (!added) return { ok: false, status: 409, error: "queue full" };
+      await run(
+        "UPDATE party_requests SET status = 'approved', decided_at = $1, decided_by = $2 WHERE id = $3",
+        [at, caller.userId, requestId],
+      );
+      await bumpRoom(code);
+    } else {
+      await run(
+        "UPDATE party_requests SET status = 'declined', decided_at = $1, decided_by = $2 WHERE id = $3",
+        [at, caller.userId, requestId],
+      );
+    }
+  }
+
+  const snapshot = await partySnapshot(code, caller);
+  if (!snapshot) return { ok: false, status: 404, error: "not found" };
+  return { ok: true, snapshot };
+}
+
+/** Host-only settings. Only the fields provided change; pending requests stay pending. */
+export async function updatePartySettings(
+  code: string,
+  caller: Caller,
+  requireApproval?: boolean,
+  theme?: string,
+  name?: string,
+  isPublic?: boolean,
+): Promise<{ ok: true; snapshot: PartySnapshot } | PartyFail> {
+  const check = await hostRoom(code, caller);
+  if ("fail" in check) return check.fail;
+
+  if (theme != null && !PARTY_THEMES.includes(theme as PartyTheme)) {
+    return { ok: false, status: 400, error: "theme must be one of " + PARTY_THEMES.join(", ") };
+  }
+
+  let cleanName: string | null = null;
+  if (name != null) {
+    cleanName = name.trim();
+    if (cleanName.length < 1 || cleanName.length > 120) {
+      return { ok: false, status: 400, error: "name must be 1-120 characters" };
+    }
+  }
+
+  await run(
+    `UPDATE party_rooms SET require_approval = COALESCE($1, require_approval),
+            theme = COALESCE($2, theme), name = COALESCE($3, name),
+            is_public = COALESCE($4, is_public), updated_at = $5 WHERE code = $6`,
+    [
+      requireApproval == null ? null : requireApproval ? 1 : 0,
+      theme ?? null,
+      cleanName,
+      isPublic == null ? null : isPublic ? 1 : 0,
+      nowIso(),
+      code,
+    ],
+  );
+
+  const snapshot = await partySnapshot(code, caller);
+  if (!snapshot) return { ok: false, status: 404, error: "not found" };
+  return { ok: true, snapshot };
+}
+
+/** Leaves the room. The room, its queue, chat and requests all stay. */
+export async function leavePartyRoom(code: string, caller: Caller): Promise<{ ok: true }> {
+  await run("DELETE FROM party_members WHERE code = $1 AND user_id = $2", [code, caller.userId]);
+  return { ok: true };
+}
+
+/** Ends the room for everyone. Host only; deletes chat and requests too. */
+export async function endParty(code: string, caller: Caller): Promise<{ ok: true } | PartyFail> {
+  const check = await hostRoom(code, caller);
+  if ("fail" in check) return check.fail;
+
+  await transaction(async (c) => {
+    await deleteRoomRows(c, code);
+  });
+  return { ok: true };
+}
+
+/** The song length inside one PlayableMedia JSON, or null when it carries none we can use. */
+function trackDurationMs(trackJson: string): number | null {
+  try {
+    const parsed = JSON.parse(trackJson) as { durationMs?: unknown };
+    const value = typeof parsed.durationMs === "string" ? Number(parsed.durationMs) : parsed.durationMs;
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where playback has reached right now: start from the host's last reported index/position
+ * and, while playing, walk forward by elapsed time and each song's duration — the same
+ * projection the app applies to a snapshot. A song with no usable duration stops the walk
+ * (its length is unknown, so we cannot know it was skipped).
+ */
+function projectPublicTrack(
+  tracks: string[],
+  room: PartyRoomRow,
+  now: number,
+): { track: string | null; current_index: number; position_ms: number } {
+  if (!tracks.length) return { track: null, current_index: 0, position_ms: 0 };
+
+  let index = Math.floor(Number(room.current_index) || 0);
+  if (index < 0) index = 0;
+  if (index >= tracks.length) return { track: null, current_index: tracks.length, position_ms: 0 };
+
+  let position = Number(room.position_ms) || 0;
+  if (Number(room.is_playing) === 0) {
+    return { track: tracks[index], current_index: index, position_ms: position };
+  }
+
+  const anchor = stateEpoch(room);
+  const elapsed = anchor > 0 ? Math.max(0, now - anchor) : 0;
+  position += elapsed;
+
+  while (index < tracks.length) {
+    const duration = trackDurationMs(tracks[index]);
+    if (duration == null) return { track: tracks[index], current_index: index, position_ms: position };
+    if (position < duration) return { track: tracks[index], current_index: index, position_ms: position };
+    position -= duration;
+    index += 1;
+  }
+  return { track: null, current_index: tracks.length, position_ms: 0 };
+}
+
+/**
+ * The discoverable rooms: live and public, busiest first. Read-only — listing never joins
+ * the caller to a room. Each entry carries the song playback reaches right now.
+ */
+export async function listPublicParties(caller: Caller): Promise<PublicPartyView[]> {
+  void caller;
+  await sweepEmptyPartyRooms();
+
+  const now = Date.now();
+  const activeSince = new Date(now - MEMBER_WINDOW_MS).toISOString();
+  const rooms = await rows<PartyRoomRow & { member_count: number }>(
+    `WITH counted AS (
+       SELECT r.*,
+              (SELECT COUNT(*)::int FROM party_members m
+               WHERE m.code = r.code AND m.last_seen_at >= $1) AS member_count
+       FROM party_rooms r
+       WHERE r.is_live = 1 AND r.is_public = 1
+     )
+     SELECT * FROM counted
+     WHERE member_count > 0 AND member_count < ${MAX_MEMBERS}
+     ORDER BY member_count DESC, updated_at DESC
+     LIMIT 50`,
+    [activeSince],
+  );
+  if (!rooms.length) return [];
+
+  const queue = await rows<{ code: string; json: string }>(
+    "SELECT code, json FROM party_queue WHERE code = ANY($1) ORDER BY code ASC, position ASC, added_at ASC",
+    [rooms.map((r) => r.code)],
+  );
+  const tracksByCode = new Map<string, string[]>();
+  for (const row of queue) {
+    const list = tracksByCode.get(row.code) ?? [];
+    list.push(row.json);
+    tracksByCode.set(row.code, list);
+  }
+
+  return rooms.map((room) => {
+    const projected = projectPublicTrack(tracksByCode.get(room.code) ?? [], room, now);
+    return {
+      code: room.code,
+      name: room.name,
+      member_count: Number(room.member_count) || 0,
+      theme: room.theme || "disco",
+      is_playing: Number(room.is_playing) !== 0,
+      track: projected.track,
+      current_index: projected.current_index,
+      position_ms: projected.position_ms,
+      server_time: stateEpoch(room),
+      server_now: now,
+    };
+  });
+}

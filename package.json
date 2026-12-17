@@ -1,0 +1,22 @@
+{
+  "name": "spotineil-party",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Long-lived Listen Party service for Spotineil (Render free tier, Supabase Postgres).",
+  "main": "dist/server.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.7.2"
+  }
+}

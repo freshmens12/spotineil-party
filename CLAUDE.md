@@ -1,0 +1,43 @@
+# Spotineil Party service — guide for future sessions
+
+The long-lived Node service behind **Listen Party**. `spotineil-web` (Vercel,
+`https://spotineil.vercel.app`) is the front door and proxies `/api/v1/party...`
+here once `PARTY_BACKEND_URL` is set in Vercel; installed Android apps therefore
+need no update. All room state is in the shared Supabase Postgres database.
+
+## Stack
+
+- Node 22 + TypeScript, plain `node:http` (no framework), `pg` with one pool (`max: 5`).
+- `src/server.ts` — HTTP routes. Handler bodies mirror the Next.js route files in
+  `spotineil-web/src/app/api/v1/party/` one-for-one: same validation order, status
+  codes and error strings. Keep them in step.
+- `src/party.ts` — ported party logic from `spotineil-web/src/lib/party.ts`. Same SQL.
+- `src/auth.ts` — `x-api-key` check, rate limits, `callerOf`, ban check (`getBan`).
+- `src/db.ts` — pool + query helpers only. This service **never migrates**: the
+  schema is owned by `spotineil-web` (`migrate()` in its `src/lib/db.ts`).
+
+## Commands
+
+```bash
+npm install
+cp .env.example .env    # DATABASE_URL (session pooler, port 5432), SPOTINEIL_API_KEY
+npm run build
+npm start               # PORT from env (Render provides it), default 3000
+```
+
+## Rules
+
+- Public probes `GET /health` and `GET /api/v1/party/wake` take no API key and make
+  no database call. Keep them that way — Render health checks and the app's wake
+  call depend on it.
+- Never commit secrets. `DATABASE_URL` and `SPOTINEIL_API_KEY` live only in Render
+  env settings and the local git-ignored `.env`.
+- Do not push or deploy until the owner says **go**.
+- Panels never show track names or chat content; this service only serves the app
+  contract, but keep error strings and JSON fields identical to the Vercel version.
+
+## Deploy
+
+Render Web Service, Node runtime, **Singapore**, free instance.
+Build `npm ci && npm run build`, start `npm start`, health check `/health`.
+See `README.md` for the full checklist and `render.yaml` for the blueprint form.

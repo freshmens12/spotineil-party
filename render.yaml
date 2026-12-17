@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: spotineil-party
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: SPOTINEIL_API_KEY
+        sync: false
