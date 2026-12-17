@@ -75,6 +75,24 @@ A `render.yaml` blueprint with the same settings is included if you prefer
 Free services spin down after 15 minutes without traffic and take about a minute
 to wake. Rooms survive restarts because all state is in Postgres.
 
+### Keeping the free service awake (optional, no code)
+
+Render free web services spin down after **15 minutes** with no inbound HTTP
+request or WebSocket message, and take about a minute to wake. The free workspace
+has **750 instance hours per month**, so one service kept awake 24/7 nearly uses
+all of it. Two no-code options:
+
+- **External uptime monitor (keeps it warm):** use any free uptime monitor (for
+  example UptimeRobot or Better Stack) to ping
+  `GET https://<party-service>.onrender.com/health` every **10–14 minutes**. The
+  health route needs no API key and makes no database call, so the pings are cheap
+  and still count as inbound traffic that resets the spin-down timer.
+- **Run nothing:** accept a roughly one-minute wake the first time someone opens
+  or joins a party after the service has been idle.
+
+Do not use a Vercel cron job for this (Hobby cron runs at most once per day), and
+do not ping every few seconds.
+
 ## Smoke checks
 
 ```bash
