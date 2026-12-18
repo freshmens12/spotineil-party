@@ -341,8 +341,16 @@ async function partySettings(req: IncomingMessage, res: ServerResponse): Promise
     else return badBody(res, "is_public must be true or false");
   }
 
-  if (!hasApproval && !hasTheme && !hasName && !hasPublic) {
-    return badBody(res, "set require_approval, theme, name or is_public");
+  const hasVideo = b?.video !== undefined && b?.video !== null;
+  let video: boolean | undefined;
+  if (hasVideo) {
+    if (b.video === true || b.video === 1) video = true;
+    else if (b.video === false || b.video === 0) video = false;
+    else return badBody(res, "video must be true or false");
+  }
+
+  if (!hasApproval && !hasTheme && !hasName && !hasPublic && !hasVideo) {
+    return badBody(res, "set require_approval, theme, name, is_public or video");
   }
 
   if (limited(res, "party-settings:" + deviceId, 30)) return;
@@ -350,7 +358,7 @@ async function partySettings(req: IncomingMessage, res: ServerResponse): Promise
   const caller = await resolveCaller(res, deviceId);
   if (!caller) return;
 
-  const result = await updatePartySettings(code, caller, approval, theme, partyName, isPublic);
+  const result = await updatePartySettings(code, caller, approval, theme, partyName, isPublic, video);
   if (!result.ok) return fail(res, result);
   return sendJson(res, 200, result.snapshot);
 }

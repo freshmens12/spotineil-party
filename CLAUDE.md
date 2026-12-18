@@ -13,8 +13,9 @@ need no update. All room state is in the shared Supabase Postgres database.
   mirror the Next.js route files in `spotineil-web/src/app/api/v1/party/` one-for-one:
   same validation order, status codes and error strings. Keep them in step.
 - `src/party.ts` — ported party logic from `spotineil-web/src/lib/party.ts`. Same SQL.
-  Two additions the web copy also carries: the room `revision` counter (in every
-  snapshot, +1 per accepted change). This copy alone adds `onPartyChange` notifications
+  Additions the web copy also carries: the room `revision` counter (in every snapshot,
+  +1 per accepted change) and room `video` mode (`party_rooms.video`, snapshot `video`,
+  host `/settings` field). This copy alone adds `onPartyChange` notifications
   and `partySocketSnapshot()` (read-only snapshot for a connected member; never joins
   or sweeps) for the broadcaster.
 - `src/auth.ts` — `x-api-key` check, rate limits, `callerOf`, ban check (`getBan`).
@@ -41,8 +42,8 @@ npm start               # PORT from env (Render provides it), default 3000
   snapshot disappears (end, sweep, leave) is closed. Ping every 25 s; a pong refreshes
   member presence (`touchPartyMember`) so connected phones are never swept. Phones
   reach this socket **directly on Render**, not through the Vercel rewrite (HTTP-only).
-- Deploy `spotineil-web`'s schema (`revision` column) **before** a service build that
-  reads it, or every party route fails on the missing column.
+- Deploy `spotineil-web`'s schema (`revision` and `video` columns) **before** a service
+  build that reads them, or every party route fails on the missing column.
 - Never commit secrets. `DATABASE_URL` and `SPOTINEIL_API_KEY` live only in Render
   env settings and the local git-ignored `.env`.
 - Do not push or deploy until the owner says **go**.

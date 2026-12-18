@@ -52,6 +52,8 @@ export type PartySnapshot = {
   require_approval: boolean;
   theme: string;
   is_public: boolean;
+  /** Video mode: everyone in the room shows the current song's music video. */
+  video: boolean;
   members: PartyMemberView[];
   messages: PartyMessageView[];
   requests: PartyRequestView[];
@@ -87,6 +89,7 @@ type PartyRoomRow = {
   require_approval: number;
   theme: string;
   is_public: number;
+  video: number;
   revision: number;
   state_at: string | null;
   state_user_id: string | null;
@@ -147,7 +150,7 @@ async function freshCode(): Promise<string> {
 async function loadRoom(code: string): Promise<PartyRoomRow | undefined> {
   return row<PartyRoomRow>(
     `SELECT code, name, host_user_id, is_live, current_index, position_ms, is_playing,
-            require_approval, theme, is_public, revision, state_at, state_user_id, created_at, updated_at, host_seen_at
+            require_approval, theme, is_public, video, revision, state_at, state_user_id, created_at, updated_at, host_seen_at
      FROM party_rooms WHERE code = $1`,
     [code],
   );
@@ -503,6 +506,7 @@ async function buildPartySnapshot(room: PartyRoomRow, caller: Caller, isMember: 
     require_approval: Number(room.require_approval) !== 0,
     theme: room.theme || "disco",
     is_public: Number(room.is_public) !== 0,
+    video: Number(room.video) !== 0,
     members: members.map((m) => ({
       name: m.name ?? m.display_name ?? m.email ?? "Guest",
       is_host: Number(m.is_host) !== 0,
@@ -817,6 +821,7 @@ export async function updatePartySettings(
   theme?: string,
   name?: string,
   isPublic?: boolean,
+  video?: boolean,
 ): Promise<{ ok: true; snapshot: PartySnapshot } | PartyFail> {
   const check = await hostRoom(code, caller);
   if ("fail" in check) return check.fail;
@@ -836,12 +841,14 @@ export async function updatePartySettings(
   await run(
     `UPDATE party_rooms SET require_approval = COALESCE($1, require_approval),
             theme = COALESCE($2, theme), name = COALESCE($3, name),
-            is_public = COALESCE($4, is_public), updated_at = $5, revision = revision + 1 WHERE code = $6`,
+            is_public = COALESCE($4, is_public), video = COALESCE($5, video),
+            updated_at = $6, revision = revision + 1 WHERE code = $7`,
     [
       requireApproval == null ? null : requireApproval ? 1 : 0,
       theme ?? null,
       cleanName,
       isPublic == null ? null : isPublic ? 1 : 0,
+      video == null ? null : video ? 1 : 0,
       nowIso(),
       code,
     ],

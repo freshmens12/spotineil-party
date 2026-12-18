@@ -29,7 +29,7 @@ two probes below.
 | `POST /api/v1/party/chat` | Chat message (member only) |
 | `POST /api/v1/party/requests` | Song request, or theme request with `kind: "theme"` |
 | `POST /api/v1/party/requests/decide` | Host approves/declines a request |
-| `POST /api/v1/party/settings` | Host settings: approval, theme, name, visibility |
+| `POST /api/v1/party/settings` | Host settings: approval, theme, name, visibility, `video` song/video mode |
 | `POST /api/v1/party/leave` | Leave the room |
 | `GET /api/v1/party/public?device_id=` | Public room list (never joins the caller) |
 | `WS /api/v1/party/ws?code=&device_id=` | Room socket: live snapshots (see below); `x-api-key` header required |
