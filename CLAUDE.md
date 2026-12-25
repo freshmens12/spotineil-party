@@ -11,7 +11,17 @@ need no update. All room state is in the shared Supabase Postgres database.
   `pg` with one pool (`max: 5`).
 - `src/server.ts` — HTTP routes plus the WebSocket broadcaster. HTTP handler bodies
   mirror the Next.js route files in `spotineil-web/src/app/api/v1/party/` one-for-one:
-  same validation order, status codes and error strings. Keep them in step.
+  same validation order, status codes and error strings. Keep them in step. Routes:
+  create/join, snapshot, state, tracks, chat (optional `reply_to`), requests,
+  requests/decide, settings, leave, end, public, wake, **`POST /api/v1/party/votes`**
+  (toggle a "Want this next" vote on an upcoming song) and **`GET /api/v1/party/recap`**
+  (read-only 24 h recap of an ended party, 404 when missing or old panel), plus
+  `WS /api/v1/party/ws`.
+- Snapshot additions (all trailing, old apps ignore them): `revision`, `server_now`,
+  `video`, `messages[].kind/reply_to/reply_name/reply_text`, `votes`
+  (`media_id, count, mine, voters`), `added_by` (names parallel to `tracks`).
+  `party_messages.kind` (`chat`/`system`) marks join/leave notices; `party_votes`,
+  `party_played` and `party_recaps` are written by the copy in `src/party.ts`.
 - `src/party.ts` — ported party logic from `spotineil-web/src/lib/party.ts`. Same SQL.
   Additions the web copy also carries: the room `revision` counter (in every snapshot,
   +1 per accepted change) and room `video` mode (`party_rooms.video`, snapshot `video`,
@@ -42,8 +52,10 @@ npm start               # PORT from env (Render provides it), default 3000
   snapshot disappears (end, sweep, leave) is closed. Ping every 25 s; a pong refreshes
   member presence (`touchPartyMember`) so connected phones are never swept. Phones
   reach this socket **directly on Render**, not through the Vercel rewrite (HTTP-only).
-- Deploy `spotineil-web`'s schema (`revision` and `video` columns) **before** a service
-  build that reads them, or every party route fails on the missing column.
+- Deploy `spotineil-web`'s schema (`revision`, `video`, `party_messages.kind`/`reply_to`,
+  tables `party_votes`, `party_played`, `party_recaps`) **before** a service build that
+  reads them, or every party route fails on the missing column/table. This service still
+  never migrates.
 - Never commit secrets. `DATABASE_URL` and `SPOTINEIL_API_KEY` live only in Render
   env settings and the local git-ignored `.env`.
 - Do not push or deploy until the owner says **go**.

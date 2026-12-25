@@ -5,6 +5,15 @@ All notable changes to this project are documented here.
 ## [Unreleased]
 
 ### Added
+- **Queue votes**: `POST /api/v1/party/votes` (`{device_id, code, media_id, vote}`) and a
+  trailing `votes` array in snapshots; broadcasts on change. Needs `party_votes` from
+  `spotineil-web` deployed first.
+- **Party recap**: played songs are recorded on accepted state pushes and a recap is stored
+  for 24 hours when a room ends or is swept; `GET /api/v1/party/recap?device_id=&code=`
+  serves it. Snapshots gain trailing `added_by`. Needs `party_played` and `party_recaps`.
+- **Chat replies and join/leave notices**: `reply_to` accepted on `/api/v1/party/chat`,
+  trailing `kind, reply_to, reply_name, reply_text` on snapshot messages and `system`
+  join/leave rows. Needs the `party_messages` `kind` and `reply_to` columns.
 - Listen Party service extracted from `spotineil-web`: the full `/api/v1/party`
   contract (create/join, snapshot, state, queue, chat, requests, decisions,
   settings, leave, end, public list) on one long-lived Node process with Postgres

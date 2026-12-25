@@ -7,6 +7,7 @@ import {
   createPartyRoom,
   decidePartyRequest,
   endParty,
+  getPartyRecap,
   joinPartyRoom,
   leavePartyRoom,
   listPublicParties,
@@ -17,6 +18,7 @@ import {
   replacePartyQueue,
   requestPartyTrack,
   sendPartyMessage,
+  togglePartyVote,
   touchPartyMember,
   updatePartySettings,
   type PartyFail,
@@ -258,7 +260,8 @@ async function partyChat(req: IncomingMessage, res: ServerResponse): Promise<voi
   if (!caller) return;
 
   const clientId = typeof b?.client_id === "string" ? b.client_id : null;
-  const result = await sendPartyMessage(code, caller, text, clientId);
+  const replyTo = typeof b?.reply_to === "string" ? b.reply_to : null;
+  const result = await sendPartyMessage(code, caller, text, clientId, replyTo);
   if (!result.ok) return fail(res, result);
   return sendJson(res, 200, result.snapshot);
 }
@@ -363,6 +366,46 @@ async function partySettings(req: IncomingMessage, res: ServerResponse): Promise
   return sendJson(res, 200, result.snapshot);
 }
 
+/** "Want this next": a member votes for an upcoming song in the queue, or takes the vote back. */
+async function partyVotes(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if (req.method !== "POST") return notFound(res);
+  const b: Body = await readJson(req);
+  const deviceId = String(b?.device_id ?? "").trim();
+  const code = String(b?.code ?? "").trim().toUpperCase();
+  const mediaId = String(b?.media_id ?? "").trim();
+  if (!deviceId || !code) return badBody(res, "device_id and code are required");
+  if (!mediaId) return badBody(res, "media_id is required");
+  const vote = b?.vote === true || b?.vote === 1 ? true : b?.vote === false || b?.vote === 0 ? false : null;
+  if (vote == null) return badBody(res, "vote must be true or false");
+  if (limited(res, "party-votes:" + deviceId, 30)) return;
+
+  const caller = await resolveCaller(res, deviceId);
+  if (!caller) return;
+
+  const result = await togglePartyVote(code, caller, mediaId, vote);
+  if (!result.ok) return fail(res, result);
+  return sendJson(res, 200, result.snapshot);
+}
+
+/** The stored recap of an ended party (kept 24 hours). Read-only: never joins or bumps revision. */
+async function partyRecap(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  if (req.method !== "GET") return notFound(res);
+  const deviceId = url.searchParams.get("device_id")?.trim() ?? "";
+  const code = (url.searchParams.get("code") ?? "").trim().toUpperCase();
+  if (!deviceId) return badBody(res, "device_id is required");
+  if (!code) return badBody(res, "code is required");
+  if (limited(res, "party-recap:" + deviceId, 60)) return;
+
+  const caller = await resolveCaller(res, deviceId);
+  if (!caller) return;
+  // The recap lists track names, so it needs the same Google sign-in as the room snapshot.
+  if (!caller.email?.trim()) return sendJson(res, 403, { error: "google_required" });
+
+  const recap = await getPartyRecap(code);
+  if (!recap) return notFound(res);
+  return sendJson(res, 200, recap);
+}
+
 /** Leaves the room. The room, its queue, chat and requests all stay. */
 async function partyLeave(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (req.method !== "POST") return notFound(res);
@@ -424,6 +467,10 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
       return partySettings(req, res);
     case "/api/v1/party/leave":
       return partyLeave(req, res);
+    case "/api/v1/party/votes":
+      return partyVotes(req, res);
+    case "/api/v1/party/recap":
+      return partyRecap(req, res, url);
     case "/api/v1/party/public":
       return partyPublic(req, res, url);
     default:
